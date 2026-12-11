@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TicketLock — High-Concurrency Seat Booking Engine</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131a30;
+      --border: #253052;
+      --text: #e8eefc;
+      --muted: #93a3c8;
+      --accent: #6366f1;
+      --available: #10b981;
+      --locked: #f59e0b;
+      --booked: #ef4444;
+      --selected: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+    }
+    header {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--panel);
+    }
+    header h1 { margin: 0; font-size: 1.15rem; }
+    .links a { color: #a5b4fc; margin-left: 16px; text-decoration: none; font-size: 0.9rem; }
+    main { max-width: 1120px; margin: 24px auto; padding: 0 16px; display: grid; gap: 20px; grid-template-columns: 1.5fr 1fr; }
+    @media (max-width: 880px) { main { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 1rem; color: #c7d2fe; }
+    .row-flex { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    button {
+      background: var(--accent); color: white; border: none; border-radius: 8px;
+      padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 0.88rem;
+    }
+    button.secondary { background: #1e293b; border: 1px solid var(--border); }
+    button.danger { background: #dc2626; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    select {
+      background: #0f172a; color: var(--text); border: 1px solid var(--border);
+      padding: 8px 10px; border-radius: 8px; width: 100%; margin-bottom: 12px;
+    }
+    .screen {
+      text-align: center; padding: 6px; margin: 12px 0 18px; border-radius: 6px;
+      background: linear-gradient(90deg, transparent, #334155, transparent);
+      font-size: 0.78rem; letter-spacing: 2px; color: var(--muted);
+    }
+    .seat-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; justify-content: center; }
+    .row-label { width: 24px; color: var(--muted); font-weight: 700; font-size: 0.85rem; }
+    .seat {
+      width: 42px; height: 36px; border-radius: 7px; font-size: 0.78rem; font-weight: 700;
+      display: flex; align-items: center; justify-content: center; cursor: pointer;
+      border: 1px solid transparent; transition: transform 0.1s ease;
+    }
+    .seat:hover { transform: translateY(-1px); }
+    .seat.AVAILABLE { background: rgba(16, 185, 129, 0.16); border-color: var(--available); color: #6ee7b7; }
+    .seat.LOCKED { background: rgba(245, 158, 11, 0.18); border-color: var(--locked); color: #fcd34d; cursor: not-allowed; }
+    .seat.BOOKED { background: rgba(239, 68, 68, 0.18); border-color: var(--booked); color: #fca5a5; cursor: not-allowed; }
+    .seat.SELECTED { background: var(--selected); color: #082f49; border-color: #bae6fd; }
+    .legend { display: flex; gap: 14px; font-size: 0.8rem; color: var(--muted); margin-top: 12px; justify-content: center; }
+    .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 4px; }
+    .log {
+      background: #070b16; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; font-family: ui-monospace, monospace; font-size: 0.78rem;
+      max-height: 220px; overflow-y: auto; white-space: pre-wrap; color: #cbd5e1;
+    }
+    .badge { padding: 3px 8px; border-radius: 999px; font-size: 0.75rem; background: #1e293b; }
+    img.qr { width: 140px; height: 140px; background: white; padding: 6px; border-radius: 8px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>TicketLock Engine <span class="badge">Neon PostgreSQL + Row Locking</span></h1>
+    <div class="links">
+      <a href="/docs" target="_blank">Swagger API Docs</a>
+      <a href="/health" target="_blank">Health</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>1. Live Show Seat Map</h2>
+      <select id="showSelect"></select>
+      <div class="screen">STAGE / SCREEN THIS WAY</div>
+      <div id="seatGrid">Loading events from Neon DB...</div>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--available)"></i>Available</span>
+        <span><i class="dot" style="background:var(--selected)"></i>Selected</span>
+        <span><i class="dot" style="background:var(--locked)"></i>Locked (Hold)</span>
+        <span><i class="dot" style="background:var(--booked)"></i>Booked</span>
+      </div>
+    </section>
+
+    <section style="display:flex; flex-direction:column; gap:16px;">
+      <div class="card">
+        <h2>2. Demo User Session</h2>
+        <div id="authStatus" style="font-size:0.86rem; color:var(--muted); margin-bottom:10px;">Not signed in</div>
+        <div class="row-flex">
+          <button class="secondary" onclick="demoLogin('alice@ticketlock.dev', 'User@123')">Login as Alice</button>
+          <button class="secondary" onclick="demoLogin('bob@ticketlock.dev', 'User@123')">Login as Bob</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. Seat Lock & Booking</h2>
+        <div id="selectionInfo" style="font-size:0.88rem; color:var(--muted); margin-bottom:10px;">
+          Select available seats from the grid.
+        </div>
+        <div class="row-flex" style="margin-bottom:10px;">
+          <button id="lockBtn" onclick="lockSelected()" disabled>Lock Seats (5m TTL)</button>
+          <button id="confirmBtn" onclick="confirmActiveBooking()" disabled>Confirm Payment</button>
+          <button id="releaseBtn" class="danger" onclick="releaseActiveBooking()" disabled>Release Lock</button>
+        </div>
+        <div id="bookingResult" style="font-size:0.86rem;"></div>
+      </div>
+
+      <div class="card">
+        <h2>4. Concurrency Simulator</h2>
+        <p style="font-size:0.82rem; color:var(--muted); margin-top:0;">
+          Fires 10 parallel lock requests for the first selected seat to prove PostgreSQL <code>FOR UPDATE NOWAIT</code> stops double-booking.
+        </p>
+        <button class="secondary" onclick="simulateRace()">Run 10x Parallel Race</button>
+      </div>
+
+      <div class="card">
+        <h2>Activity Log</h2>
+        <div id="logBox" class="log">Ready.</div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let token = null;
+    let currentUser = null;
+    let currentShowId = null;
+    let seats = [];
+    let selectedIds = new Set();
+    let activeBooking = null;
+
+    function log(msg) {
+      const box = document.getElementById('logBox');
+      box.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + box.textContent;
+    }
+
+    async function api(path, options = {}) {
+      const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      const res = await fetch(path, { ...options, headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function demoLogin(email, password) {
+      try {
+        const data = await api('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ email, password })
+        });
+        token = data.token;
+        currentUser = data.user;
+        document.getElementById('authStatus').textContent = `Signed in: ${currentUser.name} (${currentUser.email})`;
+        log(`Logged in as ${currentUser.name}`);
+      } catch (err) {
+        log(`Login error: ${err.message}`);
+      }
+    }
+
+    async function loadEvents() {
+      const select = document.getElementById('showSelect');
+      try {
+        const data = await api('/api/events');
+        select.innerHTML = '';
+        for (const ev of data.events) {
+          for (const show of ev.shows) {
+            const opt = document.createElement('option');
+            opt.value = show.id;
+            opt.textContent = `${ev.title} — ${show.screenName} (${show.availability.available}/${show.totalSeats} free)`;
+            select.appendChild(opt);
+          }
+        }
+        if (select.options.length > 0) {
+          currentShowId = select.value;
+          await loadSeatMap();
+        } else {
+          document.getElementById('seatGrid').textContent = 'No shows seeded yet. Run npm run db:seed.';
+        }
+      } catch (err) {
+        document.getElementById('seatGrid').textContent = `DB Error: ${err.message}`;
+        log(`Load events failed: ${err.message}`);
+      }
+    }
+
+    async function loadSeatMap() {
+      if (!currentShowId) return;
+      const data = await api(`/api/shows/${currentShowId}/seats`);
+      seats = data.seats;
+      renderSeats();
+    }
+
+    function renderSeats() {
+      const grid = document.getElementById('seatGrid');
+      const byRow = new Map();
+      for (const s of seats) {
+        if (!byRow.has(s.rowLabel)) byRow.set(s.rowLabel, []);
+        byRow.get(s.rowLabel).push(s);
+      }
+      grid.innerHTML = '';
+      for (const [rowLabel, rowSeats] of byRow.entries()) {
+        const rowEl = document.createElement('div');
+        rowEl.className = 'seat-row';
+        const lbl = document.createElement('span');
+        lbl.className = 'row-label';
+        lbl.textContent = rowLabel;
+        rowEl.appendChild(lbl);
+
+        for (const seat of rowSeats) {
+          const el = document.createElement('div');
+          const isSelected = selectedIds.has(seat.id);
+          el.className = `seat ${isSelected ? 'SELECTED' : seat.status}`;
+          el.textContent = seat.seatCode;
+          el.title = `${seat.seatCode} (${seat.tier}) - Rs ${(seat.pricePaise / 100).toFixed(0)} [${seat.status}]`;
+          if (seat.status === 'AVAILABLE') {
+            el.onclick = () => {
+              if (selectedIds.has(seat.id)) selectedIds.delete(seat.id);
+              else selectedIds.add(seat.id);
+              updateSelectionUI();
+              renderSeats();
+            };
+          }
+          rowEl.appendChild(el);
+        }
+        grid.appendChild(rowEl);
+      }
+      updateSelectionUI();
+    }
+
+    function updateSelectionUI() {
+      const selected = seats.filter((s) => selectedIds.has(s.id));
+      const total = selected.reduce((sum, s) => sum + s.pricePaise, 0);
+      document.getElementById('selectionInfo').textContent =
+        selected.length > 0
+          ? `Selected: ${selected.map((s) => s.seatCode).join(', ')} (Rs ${(total / 100).toFixed(2)})`
+          : 'Select available seats from the grid.';
+      document.getElementById('lockBtn').disabled = selected.length === 0 || !token;
+      document.getElementById('confirmBtn').disabled = !activeBooking || activeBooking.status !== 'PENDING';
+      document.getElementById('releaseBtn').disabled = !activeBooking || activeBooking.status !== 'PENDING';
+    }
+
+    async function lockSelected() {
+      try {
+        const data = await api('/api/bookings/lock', {
+          method: 'POST',
+          body: JSON.stringify({ showId: currentShowId, seatIds: [...selectedIds] })
+        });
+        activeBooking = data.booking;
+        selectedIds.clear();
+        document.getElementById('bookingResult').innerHTML =
+          `Held <strong>${activeBooking.bookingRef}</strong> until ${new Date(activeBooking.expiresAt).toLocaleTimeString()}`;
+        log(`Locked seats -> ${activeBooking.bookingRef}`);
+        await loadSeatMap();
+      } catch (err) {
+        log(`Lock failed: ${err.message}`);
+      }
+    }
+
+    async function confirmActiveBooking() {
+      if (!activeBooking) return;
+      try {
+        const data = await api(`/api/bookings/${activeBooking.bookingId}/confirm`, {
+          method: 'POST',
+          headers: { 'Idempotency-Key': `ui-${activeBooking.bookingId}` },
+          body: JSON.stringify({ lockToken: activeBooking.lockToken, paymentMethod: 'UPI' })
+        });
+        activeBooking = data.booking;
+        document.getElementById('bookingResult').innerHTML =
+          `<div>Confirmed! Ref: <strong>${activeBooking.bookingRef}</strong></div><img class="qr" src="${activeBooking.qrCodeDataUrl}" alt="Ticket QR" />`;
+        log(`Confirmed ${activeBooking.bookingRef}`);
+        await loadSeatMap();
+      } catch (err) {
+        log(`Confirm failed: ${err.message}`);
+      }
+    }
+
+    async function releaseActiveBooking() {
+      if (!activeBooking) return;
+      try {
+        await api(`/api/bookings/${activeBooking.bookingId}/release`, { method: 'POST' });
+        log(`Released ${activeBooking.bookingRef}`);
+        activeBooking = null;
+        document.getElementById('bookingResult').textContent = 'Lock released.';
+        await loadSeatMap();
+      } catch (err) {
+        log(`Release failed: ${err.message}`);
+      }
+    }
+
+    async function simulateRace() {
+      const targetId = [...selectedIds][0];
+      if (!token || !targetId) {
+        log('Sign in and select at least 1 available seat first.');
+        return;
+      }
+      log('Firing 10 concurrent lock requests for the same seat...');
+      const results = await Promise.allSettled(
+        Array.from({ length: 10 }, () =>
+          api('/api/bookings/lock', {
+            method: 'POST',
+            body: JSON.stringify({ showId: currentShowId, seatIds: [targetId] })
+          })
+        )
+      );
+      const won = results.filter((r) => r.status === 'fulfilled').length;
+      const rejected = results.length - won;
+      log(`Race complete -> ${won} succeeded, ${rejected} blocked with 409 Conflict!`);
+      selectedIds.clear();
+      await loadSeatMap();
+    }
+
+    document.getElementById('showSelect').addEventListener('change', (e) => {
+      currentShowId = e.target.value;
+      selectedIds.clear();
+      loadSeatMap();
+    });
+
+    loadEvents();
+  </script>
+</body>
+</html>
